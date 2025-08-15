@@ -8,7 +8,6 @@ dependencies:
  - dask
  - distributed
  - jupyterlab
- - arraylake
  - icechunk
  - cuda-version>=12.0
  - jupyterlab-nvdashboard
