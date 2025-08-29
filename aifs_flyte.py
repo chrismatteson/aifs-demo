@@ -594,216 +594,148 @@ def _png_from_da(da, title=None, figsize=(8,4)) -> str:
 @ingest_env.task(report=True)
 async def forecast_snapshot(
     forecast_dir: Dir,
-    var: str = "temperature"  # variable to plot
+    var: str = "temperature"
 ) -> str:
-    """Generate a comprehensive report of forecast data from a Dir object."""
-    
-    print(f"Generating forecast report for Dir: {forecast_dir.path}")
-    
-    # List all files in the Dir to understand the structure
-    print("Files in forecast directory:")
-    async for file in forecast_dir.walk():
-        print(f"  - {file.name}")
-    
-    # Try to open the zarr store from the Dir path
-    try:
-        print(f"Attempting to open zarr store at: {forecast_dir.path}")
-        
-        # First try to open the root store
-        root_store = xr.open_zarr(forecast_dir.path, consolidated=False)
-        print(f"Root store opened successfully")
-        print(f"Root store groups: {list(root_store.groups.keys()) if hasattr(root_store, 'groups') else 'No groups'}")
-        
-        # Look for forecast groups (they should be date/time folders)
-        import zarr
+
+
+    def _png_from_da(da, title=None, figsize=(8,4)) -> str:
+        fig, ax = plt.subplots(figsize=figsize)
+        da.plot(ax=ax)
+        if title:
+            ax.set_title(title)
+        buf = io.BytesIO()
+        fig.savefig(buf, format="png", bbox_inches="tight")
+        plt.close(fig)
+        return "data:image/png;base64," + base64.b64encode(buf.getvalue()).decode()
+
+    print(f"[report] Opening Zarr store from Dir: {forecast_dir.path}")
+
+    # Use the Dir object directly - Flyte handles the remote storage
+    # Download to a temporary local path for zarr access
+    temp_dir = "/tmp/forecast_data"
+    await forecast_dir.download(temp_dir)
+    print(f"[report] Downloaded to: {temp_dir}")
+
+    # Open the root as a Group (v3)
+    root = zarr.open_group(temp_dir, mode="r", zarr_format=3)
+
+    # Recursively enumerate group paths
+    def iter_group_paths(group, prefix=""):
+        # Include current group path first (root is "")
+        yield prefix
+        # group.groups() yields (name, subgroup) pairs in v3
+        for name, sub in group.groups():
+            subpath = f"{prefix}/{name}" if prefix else name
+            yield from iter_group_paths(sub, subpath)
+
+    # Find the first group that actually opens as a non-empty Dataset
+    chosen_group = None
+    ds = None
+    for gpath in iter_group_paths(root):
         try:
-            zarr_store = zarr.open_group(forecast_dir.path, mode='r')
-            print(f"Zarr store groups: {list(zarr_store.groups.keys())}")
-            
-            # Find the first available group with forecast data
-            forecast_group = None
-            for group_name in zarr_store.groups.keys():
-                print(f"Checking group: {group_name}")
-                try:
-                    group_store = xr.open_zarr(forecast_dir.path, group=group_name, consolidated=False)
-                    if len(group_store.data_vars) > 0:
-                        forecast_group = group_name
-                        ds = group_store
-                        print(f"Found forecast data in group: {group_name}")
-                        break
-                except Exception as e:
-                    print(f"Error opening group {group_name}: {e}")
-                    continue
+            cand = xr.open_zarr(temp_dir, group=gpath if gpath else None, consolidated=False)
+            if len(cand.data_vars) > 0:
+                chosen_group = gpath or "(root)"
+                ds = cand
+                break
         except Exception as e:
-            print(f"Error opening zarr store with zarr.open_group: {e}")
-            # Fallback: try to open directly with xarray
-            try:
-                ds = xr.open_zarr(forecast_dir.path, consolidated=False)
-                print(f"Opened zarr store directly with xarray")
-                forecast_group = None  # No specific group
-            except Exception as e2:
-                print(f"Error opening zarr store directly: {e2}")
-                raise e2
-        
-        if forecast_group is None and 'ds' not in locals():
-            print("WARNING: No forecast groups found with data!")
-            html = f"""
-            <h2>Forecast Report - No Forecast Groups Found</h2>
-            <p>Zarr store opened successfully at: <code>{forecast_dir.path}</code></p>
-            <p>But no forecast groups with data were found.</p>
-            <h3>Files found in directory:</h3>
-            <ul>
-            """
-            async for file in forecast_dir.walk():
-                html += f"<li>{file.name}</li>"
-            html += "</ul>"
-            await flyte.report.replace.aio(html)
-            await flyte.report.flush.aio()
-            return "no-forecast-groups"
-        
-        print(f"Successfully opened forecast group: {forecast_group}")
-        print(f"Dataset info: {ds}")
-        print(f"Data variables: {list(ds.data_vars.keys())}")
-        print(f"Coordinates: {list(ds.coords.keys())}")
-        print(f"Dimensions: {ds.dims}")
-        
-        if len(ds.data_vars) == 0:
-            print("WARNING: No data variables found in dataset!")
-            html = f"""
-            <h2>Forecast Report - No Data Variables Found</h2>
-            <p>Forecast group opened successfully: <code>{forecast_group}</code></p>
-            <p>But no data variables were found in the dataset.</p>
-            <h3>Dataset Info:</h3>
-            <pre>{ds}</pre>
-            <h3>Files found in directory:</h3>
-            <ul>
-            """
-            async for file in forecast_dir.walk():
-                html += f"<li>{file.name}</li>"
-            html += "</ul>"
-            await flyte.report.replace.aio(html)
-            await flyte.report.flush.aio()
-            return "no-data-variables"
-            
-    except Exception as e:
-        print(f"Error opening zarr store: {e}")
+            print(f"[report] Skipping group '{gpath}': {e}")
+            continue
+
+    if ds is None or len(ds.data_vars) == 0:
+        # Nothing found → show a helpful debug page
         html = f"""
-        <h2>Forecast Report - Error</h2>
-        <p>Could not open zarr store from: <code>{forecast_dir.path}</code></p>
-        <p>Error: {str(e)}</p>
-        <h3>Files found in directory:</h3>
+        <h2>Forecast Report - No Data Variables Found</h2>
+        <p>Opened store: <code>{temp_dir}</code> (Zarr v3)</p>
+        <p>Could not find a non-empty group.</p>
+        <h3>Debug: First-level keys</h3>
         <ul>
         """
-        async for file in forecast_dir.walk():
-            html += f"<li>{file.name}</li>"
+        # light listing just to help see the shape
+        seen = set()
+        async for f in forecast_dir.walk():
+            head = f.name.split("/",1)[0]
+            if head not in seen:
+                seen.add(head)
+                html += f"<li>{head}</li>"
+            if len(seen) > 50:
+                html += "<li>…</li>"
+                break
         html += "</ul>"
         await flyte.report.replace.aio(html)
         await flyte.report.flush.aio()
-        return "error-opening-store"
+        return "no-data-variables"
 
-    # Check if the requested variable exists
+    print(f"[report] Using group: {chosen_group}")
+    print(f"[report] Data variables: {list(ds.data_vars)}; coords: {list(ds.coords)}; dims: {dict(ds.dims)}")
+
     if var not in ds.data_vars:
-        available_vars = list(ds.data_vars.keys())
+        available = list(ds.data_vars)
         html = f"""
         <h2>Forecast Report - Variable Not Found</h2>
-        <p>Requested variable <code>{var}</code> not found in dataset.</p>
-        <h3>Available variables:</h3>
-        <ul>
+        <p>Requested <code>{var}</code> but dataset in <code>{chosen_group}</code> has:</p>
+        <ul>{"".join(f"<li><code>{v}</code></li>" for v in available)}</ul>
         """
-        for v in available_vars:
-            html += f"<li><code>{v}</code></li>"
-        html += "</ul>"
         await flyte.report.replace.aio(html)
         await flyte.report.flush.aio()
         return "variable-not-found"
 
-    # Get the data array for the requested variable
     da = ds[var]
-    print(f"Variable {var} shape: {da.shape}, dims: {da.dims}")
-    
-    # Create a comprehensive report
+
+    # Build the HTML report
     html = f"""
-    <h2>Forecast Report</h2>
-    <p><strong>Data source:</strong> <code>{forecast_dir.path}</code></p>
-    """
-    if forecast_group:
-        html += f"<p><strong>Forecast group:</strong> <code>{forecast_group}</code></p>"
-    html += f"""
+    <h2>Forecast Snapshot</h2>
+    <p><strong>Store:</strong> <code>{temp_dir}</code></p>
+    <p><strong>Group:</strong> <code>{chosen_group}</code></p>
     <p><strong>Variable:</strong> <code>{var}</code></p>
-    <p><strong>Shape:</strong> {da.shape}</p>
-    <p><strong>Dimensions:</strong> {list(da.dims)}</p>
+    <p><strong>Shape:</strong> {tuple(da.shape)} | <strong>Dims:</strong> {list(da.dims)}</p>
     """
-    
-    # Add time information if available
-    if 'time' in da.coords and len(da.coords['time']) > 0:
-        time_coords = da.coords['time']
-        html += f"<p><strong>Time range:</strong> {time_coords.values[0]} to {time_coords.values[-1]}</p>"
-        html += f"<p><strong>Number of time steps:</strong> {len(time_coords)}</p>"
-    
-    # Add spatial information if available
-    if 'lat' in da.coords and 'lon' in da.coords and len(da.coords['lat']) > 0 and len(da.coords['lon']) > 0:
-        lat_coords = da.coords['lat']
-        lon_coords = da.coords['lon']
-        html += f"<p><strong>Latitude range:</strong> {lat_coords.values[0]:.2f}° to {lat_coords.values[-1]:.2f}°</p>"
-        html += f"<p><strong>Longitude range:</strong> {lon_coords.values[0]:.2f}° to {lon_coords.values[-1]:.2f}°</p>"
-    
-    # Generate plots
-    html += "<h3>Forecast Visualizations</h3>"
-    
+
+    # Time info
+    if "time" in da.coords and da.sizes.get("time", 0) > 0:
+        t0 = np.array(da.time.values[0]).tolist()
+        t1 = np.array(da.time.values[-1]).tolist()
+        html += f"<p><strong>Time range:</strong> {t0} → {t1} | steps: {da.sizes['time']}</p>"
+
+    # Lat/Lon info
+    if "lat" in da.coords and "lon" in da.coords:
+        lat0, lat1 = float(da.lat.values[0]), float(da.lat.values[-1])
+        lon0, lon1 = float(da.lon.values[0]), float(da.lon.values[-1])
+        html += f"<p><strong>Lat:</strong> {lat0:.2f} → {lat1:.2f} | <strong>Lon:</strong> {lon0:.2f} → {lon1:.2f}</p>"
+
+    # Visuals
+    html += "<h3>Visualizations</h3>"
     try:
-        # Plot first time step if time dimension exists
-        if 'time' in da.dims and len(da.coords['time']) > 0:
-            da_first = da.isel(time=0)
-            title_first = f"{var} - Initial Time ({da.coords['time'].values[0]})"
-            img_first = _png_from_da(da_first, title=title_first)
-            html += f"""
-            <h4>Initial Time Step</h4>
-            <img src="{img_first}" style="max-width:100%;height:auto;border-radius:8px"/>
-            """
-            
-            # Plot last time step if different from first
-            if len(da.coords['time']) > 1:
-                da_last = da.isel(time=-1)
-                title_last = f"{var} - Final Time ({da.coords['time'].values[-1]})"
-                img_last = _png_from_da(da_last, title=title_last)
-                html += f"""
-                <h4>Final Time Step</h4>
-                <img src="{img_last}" style="max-width:100%;height:auto;border-radius:8px"/>
-                """
-            
-            # Plot time series at a central point if 2D data
-            if 'lat' in da.dims and 'lon' in da.dims:
-                lat_idx = len(da.coords['lat']) // 2
-                lon_idx = len(da.coords['lon']) // 2
-                da_series = da.isel(lat=lat_idx, lon=lon_idx)
-                
-                fig, ax = plt.subplots(figsize=(10, 4))
-                da_series.plot(ax=ax)
-                ax.set_title(f"{var} Time Series at Central Point")
-                ax.set_xlabel("Time")
+        if "time" in da.dims and da.sizes.get("time", 0) > 0:
+            first = da.isel(time=0)
+            last = da.isel(time=-1)
+            img_first = _png_from_da(first, title=f"{var} @ t0")
+            img_last  = _png_from_da(last,  title=f"{var} @ t{da.sizes['time']-1}")
+            html += f'<h4>Initial</h4><img src="{img_first}" style="max-width:100%;border-radius:8px"/>'
+            if da.sizes["time"] > 1:
+                html += f'<h4>Final</h4><img src="{img_last}" style="max-width:100%;border-radius:8px"/>'
+
+            if "lat" in da.dims and "lon" in da.dims:
+                lat_i = da.sizes["lat"] // 2
+                lon_i = da.sizes["lon"] // 2
+                series = da.isel(lat=lat_i, lon=lon_i)
+                fig, ax = plt.subplots(figsize=(10,4))
+                series.plot(ax=ax)
+                ax.set_title(f"{var} time series @ center")
+                ax.set_xlabel("time")
                 ax.set_ylabel(var)
-                
                 buf = io.BytesIO()
                 fig.savefig(buf, format="png", bbox_inches="tight")
                 plt.close(fig)
                 img_series = "data:image/png;base64," + base64.b64encode(buf.getvalue()).decode()
-                
-                html += f"""
-                <h4>Time Series at Central Point</h4>
-                <img src="{img_series}" style="max-width:100%;height:auto;border-radius:8px"/>
-                """
+                html += f'<h4>Center Time Series</h4><img src="{img_series}" style="max-width:100%;border-radius:8px"/>'
         else:
-            # Single snapshot if no time dimension
-            title = f"{var} - Snapshot"
-            img = _png_from_da(da, title=title)
-            html += f"""
-            <h4>Forecast Snapshot</h4>
-            <img src="{img}" style="max-width:100%;height:auto;border-radius:8px"/>
-            """
+            img = _png_from_da(da, title=f"{var} snapshot")
+            html += f'<img src="{img}" style="max-width:100%;border-radius:8px"/>'
     except Exception as e:
-        html += f"<p><strong>Error generating plots:</strong> {str(e)}</p>"
-    
-    # Add statistics
+        html += f"<p><strong>Plot error:</strong> {e}</p>"
+
+    # Stats
     try:
         html += f"""
         <h3>Statistics</h3>
@@ -815,11 +747,12 @@ async def forecast_snapshot(
         </ul>
         """
     except Exception as e:
-        html += f"<p><strong>Error calculating statistics:</strong> {str(e)}</p>"
-    
+        html += f"<p><strong>Stats error:</strong> {e}</p>"
+
     await flyte.report.replace.aio(html)
     await flyte.report.flush.aio()
     return "ok"
+
 
 @ingest_env.task
 async def ingest_and_forecast(start_date: str, end_date: str, ic_dir: str, output_dir: str):
