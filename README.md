@@ -60,6 +60,70 @@ python main.py forecast 2025-01-01 2025-01-02 --ic-dir ./aifs-data/initial-condi
 - `--ic-dir`: Directory containing initial conditions data (default: `./aifs-data/initial-conditions`)
 - `--output-dir`: Local directory to store forecast outputs (default: `./aifs-data/forecasts`)
 
+## Running on Flyte v2
+
+The AIFS demo can also be run on Flyte v2 for better orchestration and scalability.
+
+### Prerequisites for Flyte
+
+1. **Flyte v2 cluster** (local or remote)
+2. **Flyte SDK v2**: `pip install flyte-sdk>=2.0.0`
+
+### Setup
+
+1. Install Flyte dependencies:
+```bash
+pip install -r requirements-flyte.txt
+```
+
+2. Configure Flyte connection (for remote execution):
+```bash
+# Update config.yaml with your Flyte cluster details
+cp config.yaml ~/.flyte/config.yaml
+# Edit the config file with your endpoint, project, domain, etc.
+```
+
+### Running on Flyte
+
+#### Local Testing (Recommended)
+```bash
+# Test the workflow locally first (no Flyte cluster needed)
+python run_flyte_workflow.py --mode local --start-date 2025-01-01 --end-date 2025-01-02
+```
+
+#### Remote Execution
+```bash
+# Run on remote Flyte cluster
+python run_flyte_workflow.py --mode remote --start-date 2025-01-01 --end-date 2025-01-02
+```
+
+#### Command Line Options
+```bash
+python run_flyte_workflow.py --help
+```
+
+**Options:**
+- `--start-date`: Start date in YYYY-MM-DD format (default: 2025-01-01)
+- `--end-date`: End date in YYYY-MM-DD format (default: 2025-01-02)
+- `--mode`: Execution mode: `local` or `remote` (default: local)
+- `--config`: Path to Flyte config file (for remote mode, default: config.yaml)
+
+### Flyte Workflow Structure
+
+The Flyte version consists of three main tasks:
+
+1. **`ingest_data`**: Downloads and processes ECMWF data
+2. **`run_forecast`**: Runs AIFS forecasts using ingested data  
+3. **`main`**: Orchestrates the complete workflow
+
+### Flyte Benefits
+
+- **Scalability**: Automatic resource management and scaling
+- **Reproducibility**: Versioned workflows and data lineage
+- **Monitoring**: Built-in UI for tracking execution
+- **Parallelization**: Automatic parallel execution of independent tasks
+- **Resource Management**: GPU/CPU allocation and memory management
+
 ## How It Works
 
 ### Data Flow
