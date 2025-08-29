@@ -1,7 +1,7 @@
 # /// script
 # requires-python = ">=3.10"
 # dependencies = [
-#    "flyte>=2.0.0b0",
+#    "flyte>=2.0.0b18",
 #    "zarr>=2.12.0",
 #    "pandas>=1.3.0",
 #    "numpy>=1.21.0",
@@ -35,6 +35,8 @@ import io, base64
 import matplotlib.pyplot as plt
 import xarray as xr
 
+cache = "auto"
+
 PARAM_SFC = [
     "10u",
     "10v",
@@ -62,12 +64,12 @@ ingest_env = flyte.TaskEnvironment(
 
 forecast_env = flyte.TaskEnvironment(
     name="aifs-forecast",
-    resources=flyte.Resources(cpu="4",memory="2000Mi"),
+    resources=flyte.Resources(cpu="4",memory="4000Mi",gpu="T4:1"),
     image=flyte.Image.from_uv_script(__file__, name="aifs-forecast", pre=True).with_pip_packages("anemoi-inference[huggingface]==0.4.9", "anemoi-models==0.3.1"),
 )
 
 
-@ingest_env.task(cache="auto")
+@ingest_env.task(cache=cache)
 async def ingest(start_date: str, end_date: str, output_dir: str) -> Dir:
     dates = [
         item.to_pydatetime()
@@ -194,7 +196,7 @@ def get_data_for_date(
         fields[name] = values
     return fields
 
-@ingest_env.task(cache="auto", max_inline_io_bytes=100*1024*1024)  # 100MB limit
+@ingest_env.task(cache=cache, max_inline_io_bytes=100*1024*1024)  # 100MB limit
 async def get_and_store_date_local(date: datetime.datetime, output_dir: str) -> Dir:
     """Local version of get_and_store_date that works with zarr store directly."""
     print("Processing date", date)
@@ -207,9 +209,9 @@ async def get_and_store_date_local(date: datetime.datetime, output_dir: str) -> 
     #data_dict = get_all_data(date)
     # Run the three data collection tasks in parallel
     sfc_data, soil_data, pl_data = await asyncio.gather(
-        get_sfc_data(date),
-        get_soil_data(date),
-        get_pl_data(date)
+        get_sfc_data.override(resources=flyte.Resources(memory="500Mi"))(date),
+        get_soil_data.override(resources=flyte.Resources(memory="500Mi"))(date),
+        get_pl_data.override(resources=flyte.Resources(memory="500Mi"))(date)
     )
 
     # Combine the results
@@ -252,21 +254,21 @@ def get_all_data(date: datetime.datetime) -> dict[str, np.ndarray]:
     return data_dict
 
 # Replace get_all_data with these three tasks
-@ingest_env.task(cache="auto")
+@ingest_env.task(cache=cache)
 async def get_sfc_data(date: datetime.datetime) -> dict[str, np.ndarray]:
     data_dict = {}
     for param in PARAM_SFC:
         data_dict.update(get_data_for_date(date, param))
     return data_dict
 
-@ingest_env.task(cache="auto")
+@ingest_env.task(cache=cache)
 async def get_soil_data(date: datetime.datetime) -> dict[str, np.ndarray]:
     data_dict = {}
     for param in PARAM_SOIL:
         data_dict.update(get_data_for_date(date, param, SOIL_LEVELS))
     return data_dict
 
-@ingest_env.task(cache="auto")
+@ingest_env.task(cache=cache)
 async def get_pl_data(date: datetime.datetime) -> dict[str, np.ndarray]:
     data_dict = {}
     for param in PARAM_PL:
@@ -312,7 +314,7 @@ def stack_fields(data_dict: dict[str, np.ndarray]) -> tuple[list[str], np.ndarra
 
 #Forecast
 @forecast_env.task(timeout=10)
-def forecast(start_date: str, end_date: str, ic_dir: str, output_dir: str):
+async def forecast(start_date: str, end_date: str, ic_dir: Dir, output_dir: str) -> Dir:
 
     dates = [
         item.to_pydatetime()
@@ -323,36 +325,36 @@ def forecast(start_date: str, end_date: str, ic_dir: str, output_dir: str):
     import os
     os.makedirs(output_dir, exist_ok=True)
     
-    ic_store = LocalStore(ic_dir)
     target_store = LocalStore(output_dir)
 
     # Process forecasts locally
     print(f"Processing {len(dates)} forecast dates...")
     for date in tqdm(dates, desc="processing forecast dates"):
-        run_single_forecast_local(date, ic_store, target_store)
+        run_single_forecast_local(date, ic_dir, target_store)
     
     print(f"Forecast outputs stored in: {output_dir}")
+    return await Dir.from_local(output_dir)
 
 
 def run_single_forecast_local(
     date: datetime.datetime,
-    ic_store,
+    ic_dir: Dir,
     target_store,
 ) -> None:
     """
     Local version of run_single_forecast that works with zarr stores directly.
     """
     print(f"Loading initial conditions for {date}")
-    fields = fetch_initial_conditions_local(date, ic_store)
+    fields = fetch_initial_conditions_local(date, ic_dir)
 
     # Auto-detect device: CUDA if available, otherwise CPU
-    import torch
-    if torch.cuda.is_available():
-        device = "cuda"
-        print("Using CUDA for inference")
-    else:
-        device = "cpu"
-        print("CUDA not available, using CPU for inference")
+    #import torch
+    #if torch.cuda.is_available():
+    #    device = "cuda"
+    #    print("Using CUDA for inference")
+    #else:
+    #    device = "cpu"
+    #    print("CUDA not available, using CPU for inference")
 
     # Try to import anemoi components, but fall back to a simpler approach if needed
     try:
@@ -361,45 +363,50 @@ def run_single_forecast_local(
         
         print("Using full anemoi inference stack")
         checkpoint = {"huggingface": "ecmwf/aifs-single-1.0"}
-        runner = SimpleRunner(checkpoint, device=device)
+        #runner = SimpleRunner(checkpoint, device=device)
+        runner = SimpleRunner(checkpoint)
         
         date_no_tz = date.replace(tzinfo=None)
         input_state = dict(date=date_no_tz, fields=fields)
 
         print("setting up regridder")
         # Use CPU regridder if CUDA is not available
-        if device == "cuda":
-            regridder = get_gpu_regridder({"grid": "N320"}, {"grid": (0.25, 0.25)})
-        else:
+        #if device == "cuda":
+        #tabbin in beceause I commented out other stuff
+        regridder = get_gpu_regridder({"grid": "N320"}, {"grid": (0.25, 0.25)})
+        #else:
             # Create a CPU version of the regridder
-            weights_csr, target_shape = ekr.db.find({"grid": "N320"}, {"grid": (0.25, 0.25)}, "linear")
+        #    weights_csr, target_shape = ekr.db.find({"grid": "N320"}, {"grid": (0.25, 0.25)}, "linear")
             
-            class CPU_Regridder:
-                def __init__(self, weights_csr, target_shape):
-                    self.weights = weights_csr
-                    self.target_shape = target_shape
+        #    class CPU_Regridder:
+        #        def __init__(self, weights_csr, target_shape):
+        #            self.weights = weights_csr
+        #            self.target_shape = target_shape
                 
-                def regrid(self, data):
-                    return self.weights.dot(data).reshape(self.target_shape)
+        #        def regrid(self, data):
+        #            return self.weights.dot(data).reshape(self.target_shape)
             
-            regridder = CPU_Regridder(weights_csr, target_shape)
+        #    regridder = CPU_Regridder(weights_csr, target_shape)
 
         # we put data that we want to write into a queue
         q = queue.Queue()
-        lock = threading.Lock()
+        #lock = threading.Lock()
 
         def worker():
             while True:
                 (ds, store, group_name, kwargs) = q.get()
                 # lock is probably unncessary
-                with lock:
-                    ds.to_zarr(
-                        store, group=group_name, zarr_format=3, consolidated=False, **kwargs
-                    )
+                #with lock:
+                #tabbin in beceause I commented out other stuff
+                ds.to_zarr(
+                    store, group=group_name, zarr_format=3, consolidated=False, **kwargs
+                )
                 q.task_done()
 
         # a separate thread for I/O to avoid blocking the main loop
+        import threading
         threading.Thread(target=worker, daemon=True).start()
+        #worker()
 
         print("starting forecast loop")
         kwargs = {"mode": "w"}
@@ -416,6 +423,34 @@ def run_single_forecast_local(
         
     except ImportError as e:
         print(f"Warning: Could not import anemoi components: {e}")
+
+def get_gpu_regridder(source_grid, target_grid, method="linear"):
+    """Create a GPU regridder using weights the Earthkit regrid module.
+    """
+
+    # Note: import torch here to avoid having to have pytorch
+    # installed in the environment by default.
+    import torch
+
+    class GPU_Regridder:
+
+        def __init__(self, source_grid, target_grid, method="linear"):
+            weights_csr, self.target_shape = ekr.db.find(
+                source_grid, target_grid, method
+            )
+            self.weights = torch.sparse_csr_tensor(
+                torch.from_numpy(weights_csr.indptr),
+                torch.from_numpy(weights_csr.indices),
+                torch.from_numpy(weights_csr.data),
+                size=weights_csr.shape,
+            ).cuda()
+
+        def regrid(self, data):
+            tensor = torch.from_numpy(data.astype("f8")).cuda()
+            regridded = self.weights.matmul(tensor)
+            return regridded.cpu().numpy().astype("f4").reshape(self.target_shape)
+
+    return GPU_Regridder(source_grid, target_grid, method)
 
 def fetch_initial_conditions_local(
     date: datetime.datetime, ic_dir: Dir
@@ -754,16 +789,18 @@ async def forecast_snapshot(
     return "ok"
 
 
-@ingest_env.task
-async def ingest_and_forecast(start_date: str, end_date: str, ic_dir: str, output_dir: str):
+@forecast_env.task
+async def ingest_and_forecast(start_date: str, end_date: str, ic_dir: str, output_dir: str) -> Dir:
     # Use dirs for local storage
     os.makedirs(ic_dir, exist_ok=True)
     os.makedirs(output_dir, exist_ok=True)
     
-    await ingest(start_date, end_date, ic_dir)
-    await forecast(start_date, end_date, ic_dir, output_dir)
+    ic_data = await ingest(start_date, end_date, ic_dir)
+    forecast_data = await forecast(start_date, end_date, ic_data, output_dir)
 
-    return await Dir.from_local(output_dir)
+    await forecast_snapshot(forecast_data, "temperature")
+
+    return forecast_data
 
 @ingest_env.task
 async def ingest_and_simple_forecast(start_date: str, end_date: str, ic_dir: str, output_dir: str) -> Dir:
