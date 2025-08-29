@@ -1,7 +1,11 @@
 earthkit-data
 earthkit-regrid==0.4.0
 ecmwf-opendata
-arraylake
 icechunk
 dask[distributed]
 coiled
+anemoi-inference[huggingface]==0.4.9
+anemoi-models==0.3.1
+torch
+torchvision
+plotly==5.18.0
