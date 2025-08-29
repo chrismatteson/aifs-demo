@@ -51,18 +51,18 @@ SOIL_LEVELS = [1, 2]
 
 ingest_env = flyte.TaskEnvironment(
     name="aifs-ingest",
-    resources=flyte.Resources(cpu="4",memory="4000Mi"),
+    resources=flyte.Resources(cpu="4",memory="2000Mi"),
     image=flyte.Image.from_uv_script(__file__, name="aifs-ingest", pre=True),
 )
 
 forecast_env = flyte.TaskEnvironment(
     name="aifs-forecast",
-    resources=flyte.Resources(cpu="4",memory="3000Mi"),
+    resources=flyte.Resources(cpu="4",memory="2000Mi"),
     image=flyte.Image.from_uv_script(__file__, name="aifs-forecast", pre=True).with_pip_packages("anemoi-inference[huggingface]==0.4.9", "anemoi-models==0.3.1"),
 )
 
 
-@ingest_env.task(cache="auto")
+@ingest_env.task(cache="disable")
 async def ingest(start_date: str, end_date: str, output_dir: str) -> Dir:
     dates = [
         item.to_pydatetime()
@@ -75,7 +75,7 @@ async def ingest(start_date: str, end_date: str, output_dir: str) -> Dir:
 
     # Process dates locally instead of distributing to avoid icechunk compatibility issues
     print(f"Processing {len(dates)} dates...")
-    print(dates, "10")
+    print(dates, "11")
 
     #for date in tqdm(dates, desc="processing dates"):
     #    get_and_store_date_local(date, store)
@@ -120,7 +120,7 @@ def get_data_for_date(
         fields[name] = values
     return fields
 
-@ingest_env.task(cache="auto", max_inline_io_bytes=100*1024*1024)  # 100MB limit
+@ingest_env.task(cache="disable", max_inline_io_bytes=100*1024*1024)  # 100MB limit
 async def get_and_store_date_local(date: datetime.datetime, output_dir: str) -> Dir:
     """Local version of get_and_store_date that works with zarr store directly."""
     print("Processing date", date)
